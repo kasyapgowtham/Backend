@@ -29,6 +29,11 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[st
     return chunks
 
 
+def chunk_sections(text: str, max_len: int = 3500) -> list[str]:
+    """ADA files hold whole before/after examples separated by '---'. Keep each example intact."""
+    return [sec.strip()[:max_len] for sec in text.split("\n---\n") if sec.strip()]
+
+
 files = [p for p in DATA_DIR.rglob("*") if p.is_file() and p.suffix in ALLOWED_EXTS]
 if not files:
     raise FileNotFoundError("No supported files found in data/")
@@ -40,7 +45,8 @@ for f in files:
         continue
 
     rel_path = str(f.relative_to(DATA_DIR))
-    for i, chunk in enumerate(chunk_text(content)):
+    is_ada = rel_path.replace("\\", "/").startswith("ada/")
+    for i, chunk in enumerate(chunk_sections(content) if is_ada else chunk_text(content)):
         doc_text = f"FILE: {rel_path}\n{chunk}"
         emb = get_embedding(doc_text)
         records.append({

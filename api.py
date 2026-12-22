@@ -16,6 +16,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from ada_agent import router as ada_router  # noqa: E402
+
+app.include_router(ada_router)
+
 OLLAMA_BASE = "http://localhost:11434"
 CHAT_MODEL = "qwen2.5-coder:7b"
 EMBED_MODEL = "nomic-embed-text"
@@ -48,18 +52,29 @@ def find_exact_file_context(prompt: str) -> str | None:
     return None
 
 
-def retrieve_context(prompt: str, top_k: int = 3) -> str:
+ADA_WORDS = ("ada", "accessib", "aria", "wcag", "508", "screen reader", "a11y")
+
+
+def is_ada_prompt(prompt: str) -> bool:
+    p = prompt.lower()
+    return any(w in p for w in ADA_WORDS)
+
+
+def retrieve_context(prompt: str, top_k: int = 3, ada: bool = False) -> str:
     # 1. Exact filename match first
-    exact = find_exact_file_context(prompt)
-    if exact:
-        return exact
+    if not ada:
+        exact = find_exact_file_context(prompt)
+        if exact:
+            return exact
 
     # 2. Vector similarity search via NumPy (dot product on L2-normalized vectors)
     records = load_index()
+    if ada:  # ADA questions search only the mined ADA examples (data/ada/)
+        records = [r for r in records if r["file"].replace("\\", "/").startswith("ada/")]
     if not records:
         return ""
 
-    query_vec = get_embedding(prompt)
+    query_vec = get_embedding(prompt[:6000])
     scored = []
     for rec in records:
         doc_vec = np.array(rec["embedding"], dtype=np.float32)
@@ -69,6 +84,14 @@ def retrieve_context(prompt: str, top_k: int = 3) -> str:
     scored.sort(key=lambda x: x[0], reverse=True)
     top_docs = [text for _, text in scored[:top_k]]
     return "\n\n---\n\n".join(top_docs)
+
+
+ADA_SYSTEM = (
+    "You make React code written for the Lift framework (<UX type=\"...\">) ADA/WCAG compliant. "
+    "The provided examples are real fixes from our codebase: copy their conventions exactly "
+    "(for example ariaLabelText on <UX>) instead of inventing attributes. "
+    "Return the corrected code only, changing nothing the request does not need."
+)
 
 
 class GenerateRequest(BaseModel):
@@ -90,9 +113,10 @@ def health_check():
 
 @app.post("/generate")
 def generate_code(req: GenerateRequest):
-    context = retrieve_context(req.prompt)
+    ada = is_ada_prompt(req.prompt)
+    context = retrieve_context(req.prompt, top_k=5 if ada else 3, ada=ada)
 
-    system_msg = (
+    system_msg = ADA_SYSTEM if ada else (
         "You are a helpful coding assistant. Use the provided local files as your "
         "primary source of truth. If the user asks for a specific file, return its "
         "exact contents cleanly without mixing it with other files."
