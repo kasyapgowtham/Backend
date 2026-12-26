@@ -16,21 +16,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-from ada_agent import router as ada_router  # noqa: E402
-
-app.include_router(ada_router)
-
-OLLAMA_BASE = "http://localhost:11434"
+OLLAMA_BASE = "http://127.0.0.1:11434"
 CHAT_MODEL = "qwen2.5-coder:7b"
 EMBED_MODEL = "nomic-embed-text"
 DATA_DIR = Path("data")
 INDEX_FILE = Path("vectors.json")
 
+COMPONENT_MAP = {
+    "textbox": "ada_text.md",
+    "text box": "ada_text.md",
+    "text field": "ada_text.md",
+    "input": "ada_text.md",
+    "textarea": "ada_textarea.md",
+    "text area": "ada_textarea.md",
+    "combobox": "ada_text.md",     # contains <UX type="select"> example
+    "combo box": "ada_text.md",
+    "dropdown": "ada_text.md",
+    "select": "ada_text.md",
+    "checkbox": "ada_checkbox.md",
+    "checkboxgroup": "ada_checkboxGroup.md",
+    "button": "ada_button.md",
+    "buttongroup": "ada_buttonGroup.md",
+    "date": "ada_date.md",
+    "currency": "ada_currency.md",
+    "ssn": "ada_ssn.md",
+    "datatable": "ada_dataTable.md",
+    "table": "ada_dataTable.md",
+    "tooltip": "ada_tooltip.md",
+    "badge": "ada_badge.md",
+    "spinner": "ada_customspinner.md",
+    "download": "ada_downloadFile.md",
+    "timepicker": "ada_timepicker.md",
+    "tabbedsection": "ada_tabbedSection.md",
+    "tabpanel": "ada_tabPanel.md",
+    "templateeditor": "ada_templateEditor.md",
+}
 
-def load_index() -> list[dict]:
+
+def load_index() -> tuple[list[str], np.ndarray | None]:
     if not INDEX_FILE.exists():
-        return []
-    return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+        return [], None
+    records = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    if not records:
+        return [], None
+    texts = [rec["text"] for rec in records]
+    matrix = np.array([rec["embedding"] for rec in records], dtype=np.float32)
+    return texts, matrix
+
+
+# Load once at startup for instant search
+DOC_TEXTS, DOC_MATRIX = load_index()
 
 
 def get_embedding(text: str) -> np.ndarray:
@@ -46,58 +81,80 @@ def get_embedding(text: str) -> np.ndarray:
 def find_exact_file_context(prompt: str) -> str | None:
     prompt_lower = prompt.lower()
     for f in DATA_DIR.rglob("*"):
-        if f.is_file() and (f.name.lower() in prompt_lower or f.stem.lower() in prompt_lower):
+        if not f.is_file():
+            continue
+        rel = str(f.relative_to(DATA_DIR)).replace("\\", "/")
+        # Skip ada/*.md and ada_quick_reference.md so retrieval picks the best chunks instead of dumping a huge file
+        if rel.startswith("ada/") or f.name.lower() == "ada_quick_reference.md":
+            continue
+        if f.name.lower() in prompt_lower or f.stem.lower() in prompt_lower:
             content = f.read_text(encoding="utf-8", errors="ignore")
-            return f"FILE: {f.relative_to(DATA_DIR)}\n{content}"
+            return f"FILE: {rel}\n{content}"
     return None
 
 
-ADA_WORDS = ("ada", "accessib", "aria", "wcag", "508", "screen reader", "a11y")
+def retrieve_context(prompt: str, top_k: int = 8) -> str:
+    # 1. Exact filename match first (non-ada files)
+    exact = find_exact_file_context(prompt)
+    if exact:
+        return exact
 
+    prompt_lower = prompt.lower()
 
-def is_ada_prompt(prompt: str) -> bool:
-    p = prompt.lower()
-    return any(w in p for w in ADA_WORDS)
+    # 2. Pull matching sections from ada_quick_reference.md first
+    quick_ref_chunks = [
+        text for text in DOC_TEXTS
+        if "ada_quick_reference.md" in (text.splitlines()[0].lower() if text else "")
+        and any(kw in text.lower() for kw in prompt_lower.split() if len(kw) > 2)
+    ]
 
+    # 3. Compute vector similarity scores once
+    query_vec = get_embedding(prompt) if (DOC_MATRIX is not None and DOC_TEXTS) else None
+    scores = (DOC_MATRIX @ query_vec) if query_vec is not None else None
 
-def retrieve_context(prompt: str, top_k: int = 3, ada: bool = False) -> str:
-    # 1. Exact filename match first
-    if not ada:
-        exact = find_exact_file_context(prompt)
-        if exact:
-            return exact
+    # 4. Score chunks from matching ADA component files against the prompt
+    matched_files = []
+    for keyword, filename in COMPONENT_MAP.items():
+        if keyword in prompt_lower and filename not in matched_files:
+            matched_files.append(filename)
 
-    # 2. Vector similarity search via NumPy (dot product on L2-normalized vectors)
-    records = load_index()
-    if ada:  # ADA questions search only the mined ADA examples (data/ada/)
-        records = [r for r in records if r["file"].replace("\\", "/").startswith("ada/")]
-    if not records:
-        return ""
+    forced_chunks = []
+    if matched_files and scores is not None:
+        matched_indices = [
+            i for i, text in enumerate(DOC_TEXTS)
+            if any(fn.lower() in (text.splitlines()[0].lower() if text else "") for fn in matched_files)
+        ]
+        # Boost chunks with aria-describedby when asked for error messages
+        wants_error = "error" in prompt_lower or "describedby" in prompt_lower
+        matched_indices.sort(
+            key=lambda i: (
+                1 if (wants_error and "aria-describedby" in DOC_TEXTS[i]) else 0,
+                float(scores[i]),
+            ),
+            reverse=True,
+        )
+        forced_chunks = [DOC_TEXTS[i] for i in matched_indices[:6]]
 
-    query_vec = get_embedding(prompt[:6000])
-    scored = []
-    for rec in records:
-        doc_vec = np.array(rec["embedding"], dtype=np.float32)
-        score = float(np.dot(query_vec, doc_vec))
-        scored.append((score, rec["text"]))
+    # 5. Vector search fallback across all docs
+    vector_chunks = []
+    if scores is not None:
+        top_indices = np.argsort(scores)[::-1][:top_k]
+        vector_chunks = [DOC_TEXTS[i] for i in top_indices]
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top_docs = [text for _, text in scored[:top_k]]
-    return "\n\n---\n\n".join(top_docs)
-
-
-ADA_SYSTEM = (
-    "You make React code written for the Lift framework (<UX type=\"...\">) ADA/WCAG compliant. "
-    "The provided examples are real fixes from our codebase: copy their conventions exactly "
-    "(for example ariaLabelText on <UX>) instead of inventing attributes. "
-    "Return the corrected code only, changing nothing the request does not need."
-)
+    combined = list(dict.fromkeys(quick_ref_chunks[:3] + forced_chunks + vector_chunks))[:top_k]
+    return "\n\n---\n\n".join(combined)
 
 
 class GenerateRequest(BaseModel):
     prompt: str = "Give me App.js"
-    max_new_tokens: int = 500
+    max_new_tokens: int = 1024
     temperature: float = 0.2
+
+
+class FixRequest(BaseModel):
+    code: str
+    max_new_tokens: int = 1024
+    temperature: float = 0.1
 
 
 @app.get("/")
@@ -107,19 +164,28 @@ def health_check():
         "backend": "ollama+numpy-rag",
         "chat_model": CHAT_MODEL,
         "embed_model": EMBED_MODEL,
-        "indexed_chunks": len(load_index()),
+        "indexed_chunks": len(DOC_TEXTS),
     }
 
 
 @app.post("/generate")
 def generate_code(req: GenerateRequest):
-    ada = is_ada_prompt(req.prompt)
-    context = retrieve_context(req.prompt, top_k=5 if ada else 3, ada=ada)
+    context = retrieve_context(req.prompt)
 
-    system_msg = ADA_SYSTEM if ada else (
-        "You are a helpful coding assistant. Use the provided local files as your "
-        "primary source of truth. If the user asks for a specific file, return its "
-        "exact contents cleanly without mixing it with other files."
+    system_msg = (
+        "You are a Lift React framework ADA coding assistant. "
+        "STRICT RULES:\n"
+        "1. ONLY use Lift <UX> patterns shown in the provided local files.\n"
+        "2. Use <UX type='page'>, <UX type='row'>, <UX type='column'> for layout, "
+        "type='text' for textboxes, type='select' for comboboxes/dropdowns, "
+        "and model='...' instead of React useState/value/onChange.\n"
+        "3. NEVER wrap raw HTML <input>, <button>, or <select> tags inside <UX>.\n"
+        "4. NEVER invent <UX type='...'> values (e.g., use type='text', NOT type='textbox').\n"
+        "5. If the user asks for a specific file, return its exact contents cleanly without mixing it with other files.\n"
+        "6. If the retrieved context does not contain an example for the requested component, say so instead of guessing.\n"
+        "7. Return ONLY the component(s) the user explicitly asked for—do NOT add extra components like tooltips, buttons, or modals unless requested.\n"
+        "8. In ADA FIX examples containing BEFORE and AFTER blocks, ONLY follow the AFTER (ADA compliant) block—never copy the BEFORE block. "
+        "Icon-only buttons MUST include ariaLabel/arialabel and useAriaTag='true'."
     )
 
     user_content = (
@@ -147,3 +213,54 @@ def generate_code(req: GenerateRequest):
     resp.raise_for_status()
     output = resp.json()["message"]["content"]
     return {"prompt": req.prompt, "output": output}
+
+
+@app.post("/fix")
+def fix_ada_code(req: FixRequest):
+    context = retrieve_context(req.code, top_k=8)
+
+    fix_system_msg = (
+        "You are a Lift React ADA auditor and fixer. "
+        "The user will paste existing Lift React JSX code. "
+        "STRICT RULES:\n"
+        "1. Preserve the user's existing id, model, click handlers, validationRules, and business logic.\n"
+        "2. Fix ONLY ADA accessibility issues using patterns from the provided local files.\n"
+        "3. In ADA FIX examples containing BEFORE and AFTER blocks, ONLY follow the AFTER block.\n"
+        "4. Icon-only buttons MUST have ariaLabel/arialabel and useAriaTag='true'.\n"
+        "5. Fields with error messages MUST include aria-describedby matching the error element id.\n"
+        "6. NEVER wrap raw HTML <input>, <button>, or <select> inside <UX>.\n"
+        "7. Format your response strictly with two sections:\n"
+        "   ### Issues Fixed\n"
+        "   - (short bullet list of what was wrong and fixed)\n\n"
+        "   ### Fixed Code\n"
+        "   ```jsx\n"
+        "   (complete corrected snippet)\n"
+        "   ```"
+    )
+
+    user_content = (
+        f"Relevant ADA patterns from codebase:\n\n{context}\n\n"
+        f"Code to audit and fix:\n```jsx\n{req.code}\n```"
+        if context
+        else f"Code to audit and fix:\n```jsx\n{req.code}\n```"
+    )
+
+    resp = requests.post(
+        f"{OLLAMA_BASE}/api/chat",
+        json={
+            "model": CHAT_MODEL,
+            "messages": [
+                {"role": "system", "content": fix_system_msg},
+                {"role": "user", "content": user_content},
+            ],
+            "stream": False,
+            "options": {
+                "temperature": max(0.0, min(req.temperature, 1.0)),
+                "num_predict": max(64, min(req.max_new_tokens, 2048)),
+            },
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    output = resp.json()["message"]["content"]
+    return {"output": output}

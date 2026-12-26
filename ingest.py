@@ -2,21 +2,23 @@ import json
 from pathlib import Path
 import requests
 
-OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
+OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embed"
 EMBED_MODEL = "nomic-embed-text"
 DATA_DIR = Path("data")
 INDEX_FILE = Path("vectors.json")
 ALLOWED_EXTS = {".txt", ".py", ".cs", ".js", ".jsx", ".ts", ".tsx", ".json", ".md"}
+SKIP_DIRS = {"node_modules", "dist", "build", ".git", "__pycache__", "venv"}
+BATCH_SIZE = 32
 
 
-def get_embedding(text: str) -> list[float]:
+def get_embeddings_batch(texts: list[str]) -> list[list[float]]:
     resp = requests.post(
         OLLAMA_EMBED_URL,
-        json={"model": EMBED_MODEL, "input": text},
-        timeout=60,
+        json={"model": EMBED_MODEL, "input": texts},
+        timeout=120,
     )
     resp.raise_for_status()
-    return resp.json()["embeddings"][0]
+    return resp.json()["embeddings"]
 
 
 def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[str]:
@@ -34,21 +36,38 @@ def chunk_sections(text: str, max_len: int = 3500) -> list[str]:
     return [sec.strip()[:max_len] for sec in text.split("\n---\n") if sec.strip()]
 
 
-files = [p for p in DATA_DIR.rglob("*") if p.is_file() and p.suffix in ALLOWED_EXTS]
+files = [
+    p for p in DATA_DIR.rglob("*")
+    if p.is_file()
+    and p.suffix in ALLOWED_EXTS
+    and not any(part in SKIP_DIRS for part in p.parts)
+]
 if not files:
     raise FileNotFoundError("No supported files found in data/")
 
-records = []
+# 1. Collect all chunks first
+pending = []
 for f in files:
     content = f.read_text(encoding="utf-8", errors="ignore").strip()
     if not content:
         continue
 
     rel_path = str(f.relative_to(DATA_DIR))
-    is_ada = rel_path.replace("\\", "/").startswith("ada/")
+    is_ada = (
+        rel_path.replace("\\", "/").startswith("ada/")
+        or f.name.lower() == "ada_quick_reference.md"
+    )    
     for i, chunk in enumerate(chunk_sections(content) if is_ada else chunk_text(content)):
-        doc_text = f"FILE: {rel_path}\n{chunk}"
-        emb = get_embedding(doc_text)
+        pending.append((rel_path, i, f"FILE: {rel_path}\n{chunk}"))
+
+print(f"Found {len(files)} file(s), {len(pending)} chunk(s). Embedding in batches of {BATCH_SIZE}...", flush=True)
+
+# 2. Embed in batches with live progress
+records = []
+for start in range(0, len(pending), BATCH_SIZE):
+    batch = pending[start : start + BATCH_SIZE]
+    embs = get_embeddings_batch([item[2] for item in batch])
+    for (rel_path, i, doc_text), emb in zip(batch, embs):
         records.append({
             "id": f"{rel_path}::chunk_{i}",
             "file": rel_path,
@@ -56,6 +75,7 @@ for f in files:
             "text": doc_text,
             "embedding": emb,
         })
+    print(f"Embedded {len(records)}/{len(pending)} chunks...", flush=True)
 
 INDEX_FILE.write_text(json.dumps(records), encoding="utf-8")
-print(f"Indexed {len(files)} file(s) into {len(records)} chunk(s) in {INDEX_FILE}")
+print(f"Done! Indexed {len(files)} file(s) into {len(records)} chunk(s) in {INDEX_FILE}")
