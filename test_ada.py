@@ -45,7 +45,7 @@ FIX_TESTS = [
     {
         "name": "Fix icon-only delete button",
         "code": '<UX click="{del}" symbol="far fa-trash-alt" type="button"/>',
-        "must_have": ["useAriaTag", "fa-trash-alt"],
+        "must_have": ["useAriaTag", "fa-trash-alt","click"],
         "must_have_any": ["ariaLabel", "arialabel"],
         "must_not_have": ["<button"],
     },
