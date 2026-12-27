@@ -157,6 +157,27 @@ class FixRequest(BaseModel):
     temperature: float = 0.1
 
 
+class AutoRequest(BaseModel):
+    input: str
+    max_new_tokens: int = 1100
+    temperature: float = 0.2
+
+
+def detect_mode(text: str) -> str:
+    stripped = text.strip().strip('"').strip("'")
+    # 1. Existing file path on disk
+    if len(stripped) < 260 and "\n" not in stripped:
+        p = Path(stripped)
+        if p.exists() and p.is_file():
+            return "file"
+    # 2. Pasted JSX / code snippet
+    code_signals = ("<UX", "<div", "<button", "<input", "className=", "model=", "=>", "/>")
+    if any(sig in text for sig in code_signals):
+        return "fix"
+    # 3. Plain English prompt
+    return "generate"
+
+
 @app.get("/")
 def health_check():
     return {
@@ -223,10 +244,15 @@ def fix_ada_code(req: FixRequest):
         "You are a Lift React ADA auditor and fixer. "
         "The user will paste existing Lift React JSX code. "
         "STRICT RULES:\n"
-        "1. Preserve ALL existing props from the user's code (id, model, click, symbol, validationRules, etc.)—NEVER delete a click handler or prop. If a handler is written as a string like click=\"{fn}\", fix it to click={fn}.\n"        "2. Fix ONLY ADA accessibility issues using patterns from the provided local files.\n"
+        "1. Preserve ALL existing props from the user's code (id, model, click, symbol, validationRules, etc.)—NEVER delete a click handler or prop. "
+        "If a handler is written as a string like click=\"{fn}\", fix it to click={fn}.\n"
+        "2. Fix ONLY ADA accessibility issues using patterns from the provided local files.\n"
         "3. In ADA FIX examples containing BEFORE and AFTER blocks, ONLY follow the AFTER block.\n"
-        "4. Icon-only buttons MUST have ariaLabel/arialabel and useAriaTag='true'.\n"
-        "5. Fields with error messages MUST include aria-describedby matching the error element id.\n"
+        "4. Icon-only buttons MUST include useAriaTag='true' and ONLY ONE label prop: ariaLabel={Util.getLabelValue('delete')} "
+        "(use the matching action key, e.g., 'delete'). Do NOT duplicate both ariaLabel and arialabel.\n"
+        "5. Date and input fields with errormessages MUST include BOTH aria-describedby=\"<id>-error\" AND "
+        "labelSubstituteText={labelErrors.translate('<labelKey>')}, plus a matching error element "
+        "<span id=\"<id>-error\" role=\"alert\" className=\"sr-only\" aria-live=\"assertive\"> if not already present.\n"
         "6. NEVER wrap raw HTML <input>, <button>, or <select> inside <UX>.\n"
         "7. Format your response strictly with two sections:\n"
         "   ### Issues Fixed\n"
@@ -234,7 +260,9 @@ def fix_ada_code(req: FixRequest):
         "   ### Fixed Code\n"
         "   ```jsx\n"
         "   (complete corrected snippet)\n"
-        "   ```"
+        "   ```\n"
+        "8. Audit EVERY <UX> component in the file individually—do not stop after fixing the first issue "
+        "(e.g., fix both icon-only buttons AND date fields with errormessages)."
     )
 
     user_content = (
@@ -263,3 +291,38 @@ def fix_ada_code(req: FixRequest):
     resp.raise_for_status()
     output = resp.json()["message"]["content"]
     return {"output": output}
+
+
+@app.post("/auto")
+def auto_route(req: AutoRequest):
+    mode = detect_mode(req.input)
+
+    if mode == "generate":
+        res = generate_code(GenerateRequest(
+            prompt=req.input,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+        ))
+        return {"mode": "generate", "output": res["output"]}
+
+    if mode == "fix":
+        res = fix_ada_code(FixRequest(
+            code=req.input,
+            max_new_tokens=req.max_new_tokens,
+            temperature=0.1,
+        ))
+        return {"mode": "fix", "output": res["output"]}
+
+    # mode == "file"
+    file_path = Path(req.input.strip().strip('"').strip("'"))
+    original = file_path.read_text(encoding="utf-8", errors="ignore")
+    res = fix_ada_code(FixRequest(
+        code=original,
+        max_new_tokens=req.max_new_tokens,
+        temperature=0.1,
+    ))
+    return {
+        "mode": "file",
+        "file_path": str(file_path),
+        "output": res["output"],
+    }
