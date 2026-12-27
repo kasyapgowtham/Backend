@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 import numpy as np
 import requests
@@ -145,6 +146,27 @@ def retrieve_context(prompt: str, top_k: int = 8) -> str:
     return "\n\n---\n\n".join(combined)
 
 
+def extract_code_block(text: str) -> str:
+    """Pull the code inside the first ```jsx ... ``` (or ``` ... ```) block."""
+    match = re.search(r"```(?:jsx|js|tsx|ts)?\s*\n(.*?)```", text, re.DOTALL)
+    return match.group(1).strip() + "\n" if match else text.strip() + "\n"
+
+
+def detect_mode(text: str) -> str:
+    stripped = text.strip().strip('"').strip("'")
+    # 1. Existing file path on disk
+    if len(stripped) < 260 and "\n" not in stripped:
+        p = Path(stripped)
+        if p.exists() and p.is_file():
+            return "file"
+    # 2. Pasted JSX / code snippet
+    code_signals = ("<UX", "<div", "<button", "<input", "className=", "model=", "=>", "/>")
+    if any(sig in text for sig in code_signals):
+        return "fix"
+    # 3. Plain English prompt
+    return "generate"
+
+
 class GenerateRequest(BaseModel):
     prompt: str = "Give me App.js"
     max_new_tokens: int = 1024
@@ -163,19 +185,9 @@ class AutoRequest(BaseModel):
     temperature: float = 0.2
 
 
-def detect_mode(text: str) -> str:
-    stripped = text.strip().strip('"').strip("'")
-    # 1. Existing file path on disk
-    if len(stripped) < 260 and "\n" not in stripped:
-        p = Path(stripped)
-        if p.exists() and p.is_file():
-            return "file"
-    # 2. Pasted JSX / code snippet
-    code_signals = ("<UX", "<div", "<button", "<input", "className=", "model=", "=>", "/>")
-    if any(sig in text for sig in code_signals):
-        return "fix"
-    # 3. Plain English prompt
-    return "generate"
+class ApplyRequest(BaseModel):
+    file_path: str
+    content: str  # raw code to write directly (works for both Keep and Undo)
 
 
 @app.get("/")
@@ -245,7 +257,7 @@ def fix_ada_code(req: FixRequest):
         "The user will paste existing Lift React JSX code. "
         "STRICT RULES:\n"
         "1. Preserve ALL existing props from the user's code (id, model, click, symbol, validationRules, etc.)—NEVER delete a click handler or prop. "
-        "If a handler is written as a string like click=\"{fn}\", fix it to click={fn}.\n"
+        "If a handler is written as a string like click=\"{fn}\", fix it to click={fn} or click={() => fn()} (never () => fn).\n"
         "2. Fix ONLY ADA accessibility issues using patterns from the provided local files.\n"
         "3. In ADA FIX examples containing BEFORE and AFTER blocks, ONLY follow the AFTER block.\n"
         "4. Icon-only buttons MUST include useAriaTag='true' and ONLY ONE label prop: ariaLabel={Util.getLabelValue('delete')} "
@@ -313,7 +325,7 @@ def auto_route(req: AutoRequest):
         ))
         return {"mode": "fix", "output": res["output"]}
 
-    # mode == "file"
+    # mode == "file" — return original + fixed_code for Copilot-style diff review
     file_path = Path(req.input.strip().strip('"').strip("'"))
     original = file_path.read_text(encoding="utf-8", errors="ignore")
     res = fix_ada_code(FixRequest(
@@ -324,5 +336,17 @@ def auto_route(req: AutoRequest):
     return {
         "mode": "file",
         "file_path": str(file_path),
+        "original": original,
+        "fixed_code": extract_code_block(res["output"]),
         "output": res["output"],
     }
+
+
+@app.post("/apply")
+def apply_to_file(req: ApplyRequest):
+    file_path = Path(req.file_path.strip().strip('"').strip("'"))
+    if not file_path.exists() or not file_path.is_file():
+        return {"status": "error", "detail": f"File not found: {file_path}"}
+
+    file_path.write_text(req.content, encoding="utf-8")
+    return {"status": "applied", "file_path": str(file_path)}
